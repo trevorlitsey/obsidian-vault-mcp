@@ -4,10 +4,11 @@ import {
   GetCommand,
   PutCommand,
   DeleteCommand,
+  TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { randomBytes, createHash } from 'crypto';
 
-const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
 const TABLE = requireEnv('TABLE_NAME');
 
 function requireEnv(name: string): string {
@@ -36,7 +37,7 @@ export async function putItem(item: Stored, ttlSeconds?: number): Promise<void> 
 }
 
 export async function getItem<T extends Stored = Stored>(pk: string): Promise<T | null> {
-  const { Item } = await ddb.send(new GetCommand({ TableName: TABLE, Key: { pk } }));
+  const { Item } = await ddb.send(new GetCommand({ TableName: TABLE, Key: { pk }, ConsistentRead: true }));
   if (!Item) return null;
   if (typeof Item.expires_at === 'number' && Item.expires_at * 1000 < Date.now()) return null;
   return Item as T;
@@ -74,6 +75,7 @@ export interface RepoPickerSessionRecord extends Stored {
   resource?: string;
   client_state?: string;
   github_token: string;
+  github_credential_id?: string;
 }
 
 export interface AuthCodeRecord extends Stored {
@@ -84,6 +86,7 @@ export interface AuthCodeRecord extends Stored {
   code_challenge_method: 'S256';
   resource?: string;
   github_token: string;
+  github_credential_id?: string;
   repo_owner: string;
   repo_name: string;
   repo_branch: string;
@@ -93,6 +96,7 @@ export interface SessionRecord extends Stored {
   access_token: string;
   client_id: string;
   github_token: string;
+  github_credential_id?: string;
   repo_owner: string;
   repo_name: string;
   repo_branch: string;
@@ -103,8 +107,38 @@ export interface RefreshRecord extends Stored {
   refresh_token: string;
   client_id: string;
   github_token: string;
+  github_credential_id?: string;
   repo_owner: string;
   repo_name: string;
   repo_branch: string;
   resource?: string;
+}
+
+// Compare-and-swap protects rotating upstream credentials across Lambda instances.
+export async function compareCredential(item: Stored, version?: number): Promise<boolean> {
+  try {
+    await ddb.send(new PutCommand({
+      TableName: TABLE, Item: item,
+      ConditionExpression: version === undefined ? 'attribute_not_exists(pk)' : '#v = :v',
+      ...(version === undefined ? {} : {
+        ExpressionAttributeNames: { '#v': 'version' },
+        ExpressionAttributeValues: { ':v': version },
+      }),
+    }));
+    return true;
+  } catch (err) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+export async function rotateMcpTokens(session: SessionRecord, refresh: RefreshRecord, consumedPk?: string): Promise<void> {
+  session.expires_at = Math.floor(Date.now() / 1000) + 3600;
+  refresh.expires_at = Math.floor(Date.now() / 1000) + 30 * 86400;
+  await ddb.send(new TransactWriteCommand({ TransactItems: [
+    { Put: { TableName: TABLE, Item: session } },
+    { Put: { TableName: TABLE, Item: refresh } },
+    ...(consumedPk ? [{ Delete: { TableName: TABLE, Key: { pk: consumedPk },
+      ConditionExpression: 'attribute_exists(pk)' } }] : []),
+  ] }));
 }

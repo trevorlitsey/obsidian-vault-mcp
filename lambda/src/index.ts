@@ -1,6 +1,7 @@
+import { githubAccess } from './github-credentials.js';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { callTool, TOOLS, type VaultContext } from './mcp-tools.js';
-import { isGitHubAuthError } from './github-oauth.js';
+import { isGitHubAuthError, ReconnectRequired } from './github-oauth.js';
 import {
   oauthProtectedResource,
   oauthAuthorizationServer,
@@ -111,6 +112,7 @@ async function handleMcp(event: APIGatewayProxyEventV2, baseUrl: string): Promis
       case 'tools/call': {
         const toolName = params.name as string;
         const toolArgs = (params.arguments as Record<string, unknown>) || {};
+        ctx.token = await githubAccess(session);
         const content = await callTool(toolName, toolArgs, ctx);
         return jsonResponse(200, { jsonrpc: '2.0', id, result: { content } });
       }
@@ -124,7 +126,7 @@ async function handleMcp(event: APIGatewayProxyEventV2, baseUrl: string): Promis
         });
     }
   } catch (err) {
-    if (isGitHubAuthError(err)) {
+    if (err instanceof ReconnectRequired || isGitHubAuthError(err)) {
       return jsonResponse(200, {
         jsonrpc: '2.0',
         id,
@@ -134,8 +136,7 @@ async function handleMcp(event: APIGatewayProxyEventV2, baseUrl: string): Promis
         },
       });
     }
-    const message = err instanceof Error ? err.message : String(err);
-    return jsonResponse(200, { jsonrpc: '2.0', id, error: { code: -32000, message } });
+    return jsonResponse(200, { jsonrpc: '2.0', id, error: { code: -32000, message: 'Vault request failed. Please retry.' } });
   }
 }
 
@@ -172,8 +173,7 @@ export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGateway
     }
     return { statusCode: 404, body: 'Not Found' };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error('Unhandled error', err);
-    return jsonResponse(500, { error: 'internal_error', message });
+    console.error('Unhandled request failure');
+    return jsonResponse(500, { error: 'internal_error' });
   }
 };

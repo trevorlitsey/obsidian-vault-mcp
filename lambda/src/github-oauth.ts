@@ -30,26 +30,49 @@ export function buildAuthorizeUrl(state: string, redirectUri: string, scope = 'r
   return url.toString();
 }
 
-export async function exchangeCodeForToken(code: string, redirectUri: string): Promise<string> {
-  const secret = await clientSecret();
+export interface GitHubTokens {
+  access_token: string;
+  refresh_token?: string;
+  access_expires_at?: number;
+  refresh_expires_at?: number;
+}
+
+export class ReconnectRequired extends Error {
+  constructor() { super('GitHub authorization expired or was denied. Please reconnect this MCP server.'); }
+}
+
+async function requestTokens(params: Record<string, string>): Promise<GitHubTokens> {
   const res = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      client_id: clientId(),
-      client_secret: secret,
-      code,
-      redirect_uri: redirectUri,
-    }),
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({ client_id: clientId(), client_secret: await clientSecret(), ...params }),
   });
-  const data = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
-  if (!data.access_token) {
-    throw new Error(`GitHub token exchange failed: ${data.error_description ?? data.error ?? 'no token returned'}`);
+  const data = await res.json() as {
+    access_token?: string; refresh_token?: string; expires_in?: number;
+    refresh_token_expires_in?: number; error?: string;
+  };
+  if (['bad_refresh_token', 'invalid_grant', 'access_denied'].includes(data.error ?? '') && res.status < 500) {
+    throw new ReconnectRequired();
   }
-  return data.access_token;
+  if (!res.ok || data.error || !data.access_token ||
+      (params.grant_type && !data.refresh_token)) {
+    throw new Error('GitHub token service temporarily unavailable. Please retry.');
+  }
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    access_token: data.access_token, refresh_token: data.refresh_token,
+    access_expires_at: data.expires_in ? now + data.expires_in : undefined,
+    refresh_expires_at: data.refresh_token_expires_in ? now + data.refresh_token_expires_in : undefined,
+  };
+}
+
+export function exchangeCodeForToken(code: string, redirectUri: string): Promise<GitHubTokens> {
+  return requestTokens({ code, redirect_uri: redirectUri });
+}
+
+export function refreshGitHubToken(refresh_token: string): Promise<GitHubTokens> {
+  return requestTokens({ grant_type: 'refresh_token', refresh_token });
 }
 
 export interface RepoChoice {
@@ -103,5 +126,5 @@ export async function verifyRepoAccess(token: string, owner: string, name: strin
 
 export function isGitHubAuthError(err: unknown): boolean {
   const status = (err as { status?: number }).status;
-  return status === 401 || status === 403;
+  return status === 401 || (status === 403 && !(err as { response?: { headers?: Record<string, string> } }).response?.headers?.['retry-after'] && (err as { response?: { headers?: Record<string, string> } }).response?.headers?.['x-ratelimit-remaining'] !== '0');
 }

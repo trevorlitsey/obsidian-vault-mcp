@@ -1,6 +1,8 @@
+import { githubAccess, saveCredential } from './github-credentials.js';
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import {
   putItem,
+  rotateMcpTokens,
   getItem,
   deleteItem,
   randomToken,
@@ -19,11 +21,11 @@ import {
   getRepoDefaultBranch,
   verifyRepoAccess,
   isGitHubAuthError,
+  ReconnectRequired,
 } from './github-oauth.js';
 import { renderRepoPicker } from './repo-picker.js';
 
 const ACCESS_TTL = 60 * 60; // 1 hour
-const REFRESH_TTL = 60 * 60 * 24 * 30; // 30 days
 const CODE_TTL = 10 * 60;
 const STATE_TTL = 10 * 60;
 const PICKER_TTL = 30 * 60;
@@ -178,7 +180,9 @@ export async function callback(event: APIGatewayProxyEventV2): Promise<APIGatewa
   }
   await deleteItem(`STATE#${state}`);
 
-  const githubToken = await exchangeCodeForToken(code, callbackUrl());
+  const tokens = await exchangeCodeForToken(code, callbackUrl());
+  const githubToken = tokens.access_token;
+  const credentialId = await saveCredential(tokens);
   const repos = await listUserRepos(githubToken);
 
   const pickerId = randomToken(16);
@@ -192,6 +196,7 @@ export async function callback(event: APIGatewayProxyEventV2): Promise<APIGatewa
     resource: stateRecord.resource,
     client_state: stateRecord.client_state,
     github_token: githubToken,
+    github_credential_id: credentialId,
   };
   await putItem(picker, PICKER_TTL);
 
@@ -213,7 +218,7 @@ export async function selectRepo(event: APIGatewayProxyEventV2): Promise<APIGate
 
   const [owner, name] = repoFullName.split('/');
   if (!owner || !name) return html(400, '<h1>Invalid repo selection</h1>');
-  const branch = await getRepoDefaultBranch(picker.github_token, owner, name);
+  const branch = await getRepoDefaultBranch(await githubAccess(picker), owner, name);
 
   const authCode = randomToken();
   const codeRecord: AuthCodeRecord = {
@@ -225,6 +230,7 @@ export async function selectRepo(event: APIGatewayProxyEventV2): Promise<APIGate
     code_challenge_method: 'S256',
     resource: picker.resource,
     github_token: picker.github_token,
+    github_credential_id: picker.github_credential_id,
     repo_owner: owner,
     repo_name: name,
     repo_branch: branch,
@@ -255,7 +261,6 @@ async function exchangeAuthorizationCode(form: Record<string, string>): Promise<
   }
   const record = await getItem<AuthCodeRecord>(`CODE#${code}`);
   if (!record) return json(400, { error: 'invalid_grant' });
-  await deleteItem(`CODE#${code}`);
 
   if (record.client_id !== clientId || record.client_redirect_uri !== redirectUri) {
     return json(400, { error: 'invalid_grant' });
@@ -266,7 +271,9 @@ async function exchangeAuthorizationCode(form: Record<string, string>): Promise<
 
   return issueTokens({
     clientId,
+    consumedPk: record.pk,
     githubToken: record.github_token,
+    credentialId: record.github_credential_id,
     owner: record.repo_owner,
     name: record.repo_name,
     branch: record.repo_branch,
@@ -282,23 +289,23 @@ async function exchangeRefreshToken(form: Record<string, string>): Promise<APIGa
   if (!record || record.client_id !== clientId) return json(400, { error: 'invalid_grant' });
 
   try {
-    await verifyRepoAccess(record.github_token, record.repo_owner, record.repo_name);
+    await verifyRepoAccess(await githubAccess(record), record.repo_owner, record.repo_name);
   } catch (err) {
-    if (isGitHubAuthError(err)) {
+    if (err instanceof ReconnectRequired || isGitHubAuthError(err)) {
       await deleteItem(`REFRESH#${refreshToken}`);
       return json(400, {
         error: 'invalid_grant',
         error_description: 'GitHub authorization for the selected vault repo is no longer valid. Please reconnect this MCP server.',
       });
     }
-    throw err;
+    return json(503, { error: 'temporarily_unavailable', error_description: 'GitHub is temporarily unavailable. Please retry.' });
   }
-
-  await deleteItem(`REFRESH#${refreshToken}`);
 
   return issueTokens({
     clientId,
+    consumedPk: record.pk,
     githubToken: record.github_token,
+    credentialId: record.github_credential_id,
     owner: record.repo_owner,
     name: record.repo_name,
     branch: record.repo_branch,
@@ -308,7 +315,9 @@ async function exchangeRefreshToken(form: Record<string, string>): Promise<APIGa
 
 async function issueTokens(args: {
   clientId: string;
+  consumedPk?: string;
   githubToken: string;
+  credentialId?: string;
   owner: string;
   name: string;
   branch: string;
@@ -321,6 +330,7 @@ async function issueTokens(args: {
     access_token: accessToken,
     client_id: args.clientId,
     github_token: args.githubToken,
+    github_credential_id: args.credentialId,
     repo_owner: args.owner,
     repo_name: args.name,
     repo_branch: args.branch,
@@ -331,12 +341,20 @@ async function issueTokens(args: {
     refresh_token: refreshToken,
     client_id: args.clientId,
     github_token: args.githubToken,
+    github_credential_id: args.credentialId,
     repo_owner: args.owner,
     repo_name: args.name,
     repo_branch: args.branch,
     resource: args.resource,
   };
-  await Promise.all([putItem(session, ACCESS_TTL), putItem(refresh, REFRESH_TTL)]);
+  try {
+    await rotateMcpTokens(session, refresh, args.consumedPk);
+  } catch (err) {
+    if ((err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.some(reason => reason.Code === 'ConditionalCheckFailed')) {
+      return json(400, { error: 'invalid_grant' });
+    }
+    return json(503, { error: 'temporarily_unavailable' });
+  }
 
   return json(200, {
     access_token: accessToken,
