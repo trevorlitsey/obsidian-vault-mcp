@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 async function fixture() {
-  const s = { mode: '', consumed: false, issued: null };
+  const s = { mode: '', consumed: false, issued: null, cancellationReasons: null };
   globalThis.__grantTest = s;
   const result = await build({ entryPoints: ['lambda/src/oauth-handlers.ts'], bundle: true,
     format: 'esm', platform: 'node', write: false, plugins: [{name: 'mocks', setup(b) {
@@ -18,7 +18,7 @@ async function fixture() {
           export const getItem = async () => s.consumed ? null : ({pk:'REFRESH#old',client_id:'client',github_token:'old',github_credential_id:'shared',repo_owner:'owner',repo_name:'vault',repo_branch:'notes',resource:'resource'});
           export const rotateMcpTokens = async (session, refresh, consumed) => {
             if(s.mode==='storage') throw new Error('temporary');
-            if(s.mode==='credential-race') throw {CancellationReasons:[{Code:'ConditionalCheckFailed'},{Code:'None'},{Code:'None'},{Code:'None'}]};
+            if(s.cancellationReasons) throw {name:'TransactionCanceledException',CancellationReasons:s.cancellationReasons};
             s.issued={session,refresh,consumed}; s.consumed=true;
           };` : a.path.includes('github-credentials') ? `
           export const saveCredential = async () => 'shared';
@@ -55,7 +55,7 @@ test('refresh resolves shared credential and preserves client, vault and resourc
   assert.equal(s.issued.consumed,'REFRESH#old');
 });
 test('transient upstream and storage errors preserve MCP refresh for retry',async()=>{
-  for(const mode of ['transient','storage','credential-race']) {
+  for(const mode of ['transient','storage']) {
     const {s,run}=await fixture(); s.mode=mode;
     assert.equal((await run()).statusCode,503); assert.equal(s.consumed,false);
     s.mode=''; assert.equal((await run()).statusCode,200);
@@ -65,4 +65,36 @@ test('permanent denial requires reconnect',async()=>{
   const {s,run}=await fixture();s.mode='denied';
   const result=await run();assert.equal(result.statusCode,400);
   assert.match(JSON.parse(result.body).error_description,/reconnect/);
+});
+
+test('credential CAS cancellation leaves the old grant retryable',async()=>{
+  const {s,run}=await fixture();
+  s.cancellationReasons=['ConditionalCheckFailed','None','None','None'].map(Code=>({Code}));
+  const result=await run();
+  assert.equal(result.statusCode,503);
+  assert.equal(JSON.parse(result.body).error,'temporarily_unavailable');
+  assert.equal(s.consumed,false);
+  assert.equal(s.issued,null);
+  s.cancellationReasons=null;
+  assert.equal((await run()).statusCode,200);
+  assert.equal(s.issued.consumed,'REFRESH#old');
+});
+test('consumed grant cancellation returns invalid_grant',async()=>{
+  const {s,run}=await fixture();
+  s.cancellationReasons=['None','None','None','ConditionalCheckFailed'].map(Code=>({Code}));
+  const result=await run();
+  assert.equal(result.statusCode,400);
+  assert.equal(JSON.parse(result.body).error,'invalid_grant');
+  assert.equal(s.issued,null);
+});
+
+test('conditional failures outside the consumed grant remain retryable',async()=>{
+  for(const index of [1,2]) {
+    const {s,run}=await fixture();
+    s.cancellationReasons=Array.from({length:4},(_,i)=>({Code:i===index?'ConditionalCheckFailed':'None'}));
+    const result=await run();
+    assert.equal(result.statusCode,503);
+    assert.equal(JSON.parse(result.body).error,'temporarily_unavailable');
+    assert.equal(s.consumed,false);
+  }
 });

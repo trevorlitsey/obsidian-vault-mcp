@@ -350,7 +350,10 @@ async function issueTokens(args: {
   try {
     await rotateMcpTokens(session, refresh, args.consumedPk);
   } catch (err) {
-    if ((err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.slice(args.credentialId ? 1 : 0).some(reason => reason.Code === 'ConditionalCheckFailed')) {
+    // Transaction order is optional credential CAS, session, refresh, consumed grant.
+    // Only a failed grant delete means invalid_grant; CAS contention is retryable.
+    const grantIndex = args.credentialId ? 3 : 2;
+    if (args.consumedPk && (err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.[grantIndex]?.Code === 'ConditionalCheckFailed') {
       return json(400, { error: 'invalid_grant' });
     }
     return json(503, { error: 'temporarily_unavailable' });

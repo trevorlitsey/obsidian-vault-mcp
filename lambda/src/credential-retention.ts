@@ -7,4 +7,3 @@ export function credentialExpiry(tokens: GitHubTokens, deadline: number): number
     ? Math.min(deadline, Math.max(tokens.access_expires_at, tokens.refresh_expires_at))
     : deadline;
 }
-
