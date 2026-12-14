@@ -25,3 +25,14 @@ persistence is retried with the same pair. If execution dies during rotation or 
 persist it, an abandoned lock requires reconnect rather than risking reuse of a consumed
 token. Network failures can also be ambiguous; MCP refresh remains available for retry,
 but reconnect may ultimately be required if GitHub consumed the upstream token.
+
+Credential retention starts at 40 minutes (picker plus authorization-code lifetime).
+Successful MCP issuance atomically extends it to the new 30-day refresh deadline,
+without shortening an older binding's retention. Known upstream refresh/access
+lifetimes cap new extensions at the later expiry; nonexpiring access is bounded
+by MCP retention. Rotation preserves retention and uses the same version CAS as
+issuance. A concurrent rotation/issuance conflict returns a retryable response.
+New binding records contain an empty legacy token field, keeping the actual token
+pair solely in the shared credential record. DynamoDB TTL deletion is asynchronous;
+application reads reject expired records immediately. Existing untouched records
+without TTL require separate cleanup; this change does not scan or migrate data.

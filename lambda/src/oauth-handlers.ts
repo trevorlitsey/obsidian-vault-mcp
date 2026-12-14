@@ -195,7 +195,7 @@ export async function callback(event: APIGatewayProxyEventV2): Promise<APIGatewa
     code_challenge_method: 'S256',
     resource: stateRecord.resource,
     client_state: stateRecord.client_state,
-    github_token: githubToken,
+    github_token: '',
     github_credential_id: credentialId,
   };
   await putItem(picker, PICKER_TTL);
@@ -229,7 +229,7 @@ export async function selectRepo(event: APIGatewayProxyEventV2): Promise<APIGate
     code_challenge: picker.code_challenge,
     code_challenge_method: 'S256',
     resource: picker.resource,
-    github_token: picker.github_token,
+    github_token: picker.github_credential_id ? '' : picker.github_token,
     github_credential_id: picker.github_credential_id,
     repo_owner: owner,
     repo_name: name,
@@ -329,7 +329,7 @@ async function issueTokens(args: {
     pk: `SESSION#${accessToken}`,
     access_token: accessToken,
     client_id: args.clientId,
-    github_token: args.githubToken,
+    github_token: args.credentialId ? '' : args.githubToken,
     github_credential_id: args.credentialId,
     repo_owner: args.owner,
     repo_name: args.name,
@@ -340,7 +340,7 @@ async function issueTokens(args: {
     pk: `REFRESH#${refreshToken}`,
     refresh_token: refreshToken,
     client_id: args.clientId,
-    github_token: args.githubToken,
+    github_token: args.credentialId ? '' : args.githubToken,
     github_credential_id: args.credentialId,
     repo_owner: args.owner,
     repo_name: args.name,
@@ -350,7 +350,7 @@ async function issueTokens(args: {
   try {
     await rotateMcpTokens(session, refresh, args.consumedPk);
   } catch (err) {
-    if ((err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.some(reason => reason.Code === 'ConditionalCheckFailed')) {
+    if ((err as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.slice(args.credentialId ? 1 : 0).some(reason => reason.Code === 'ConditionalCheckFailed')) {
       return json(400, { error: 'invalid_grant' });
     }
     return json(503, { error: 'temporarily_unavailable' });

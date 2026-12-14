@@ -18,6 +18,7 @@ async function fixture() {
           export const getItem = async () => s.consumed ? null : ({pk:'REFRESH#old',client_id:'client',github_token:'old',github_credential_id:'shared',repo_owner:'owner',repo_name:'vault',repo_branch:'notes',resource:'resource'});
           export const rotateMcpTokens = async (session, refresh, consumed) => {
             if(s.mode==='storage') throw new Error('temporary');
+            if(s.mode==='credential-race') throw {CancellationReasons:[{Code:'ConditionalCheckFailed'},{Code:'None'},{Code:'None'},{Code:'None'}]};
             s.issued={session,refresh,consumed}; s.consumed=true;
           };` : a.path.includes('github-credentials') ? `
           export const saveCredential = async () => 'shared';
@@ -46,13 +47,15 @@ test('refresh resolves shared credential and preserves client, vault and resourc
   assert.equal((await run('wrong')).statusCode,400); assert.equal(s.consumed,false);
   assert.equal((await run()).statusCode,200);
   assert.equal(s.issued.session.github_credential_id,'shared');
+  assert.equal(s.issued.session.github_token,'');
+  assert.equal(s.issued.refresh.github_token,'');
   assert.equal(s.issued.session.repo_branch,'notes');
   assert.equal(s.issued.session.resource,'resource');
   assert.equal(s.issued.session.client_id,'client');
   assert.equal(s.issued.consumed,'REFRESH#old');
 });
 test('transient upstream and storage errors preserve MCP refresh for retry',async()=>{
-  for(const mode of ['transient','storage']) {
+  for(const mode of ['transient','storage','credential-race']) {
     const {s,run}=await fixture(); s.mode=mode;
     assert.equal((await run()).statusCode,503); assert.equal(s.consumed,false);
     s.mode=''; assert.equal((await run()).statusCode,200);

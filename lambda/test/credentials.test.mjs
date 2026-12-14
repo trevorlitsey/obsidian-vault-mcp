@@ -35,6 +35,7 @@ test('rotation is durable and shared by concurrent sessions', async () => {
   const {state, api, binding} = await fixture();
   assert.deepEqual(await Promise.all(Array.from({length: 8}, () => api.githubAccess(binding))), Array(8).fill('new-access'));
   assert.equal(state.calls, 1);
+  assert.ok(state.records.get('GITHUB#credential-id').expires_at <= Date.now()/1000 + 2400);
   assert.equal(state.records.get('GITHUB#credential-id').refresh_token, 'new-refresh');
   assert.equal(await api.githubAccess(binding), 'new-access');
 });
@@ -66,5 +67,22 @@ test('missing refresh token and abandoned rotations require reconnect', async ()
   await assert.rejects(api.githubAccess(binding));
   delete r.locked_until; delete r.refresh_token;
   await assert.rejects(api.githubAccess(binding));
+  assert.equal(state.calls, 0);
+});
+
+test('abandoned picker retention is bounded and save collision fails closed', async () => {
+  const {state, api} = await fixture();
+  const record = structuredClone(state.records.get('GITHUB#credential-id'));
+  assert.ok(record.expires_at > Date.now()/1000 + 2390);
+  assert.ok(record.expires_at <= Date.now()/1000 + 2400);
+  await assert.rejects(api.saveCredential({access_token:'collision'}));
+  assert.deepEqual(state.records.get(record.pk), record);
+});
+test('refresh expiry does not invalidate a still-valid access token', async () => {
+  const {state, api, binding} = await fixture();
+  const record = state.records.get('GITHUB#credential-id');
+  record.access_expires_at = Math.floor(Date.now()/1000) + 30;
+  record.refresh_expires_at = 1;
+  assert.equal(await api.githubAccess(binding), 'old-access');
   assert.equal(state.calls, 0);
 });

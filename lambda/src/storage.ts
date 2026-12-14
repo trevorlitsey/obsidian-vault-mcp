@@ -1,3 +1,4 @@
+import { credentialExpiry } from './credential-retention.js';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DynamoDBDocumentClient,
@@ -135,7 +136,22 @@ export async function compareCredential(item: Stored, version?: number): Promise
 export async function rotateMcpTokens(session: SessionRecord, refresh: RefreshRecord, consumedPk?: string): Promise<void> {
   session.expires_at = Math.floor(Date.now() / 1000) + 3600;
   refresh.expires_at = Math.floor(Date.now() / 1000) + 30 * 86400;
+  // Extend retention in the same transaction as issuance. Version CAS prevents
+  // overwriting a rotation; locked credentials are retried by the caller later.
+  const credential = session.github_credential_id
+    ? await getItem<Stored & { version: number; access_token: string; access_expires_at?: number; refresh_expires_at?: number }>(`GITHUB#${session.github_credential_id}`)
+    : null;
+  if (session.github_credential_id && (!credential || credential.locked_until || credential.denied)) {
+    throw new Error('GitHub credential unavailable. Please retry.');
+  }
+  const retained = credential ? {
+    ...credential, version: credential.version + 1,
+    expires_at: Math.max(credential.expires_at ?? 0, credentialExpiry(credential, refresh.expires_at)),
+  } : null;
   await ddb.send(new TransactWriteCommand({ TransactItems: [
+    ...(retained && credential ? [{ Put: { TableName: TABLE, Item: retained,
+      ConditionExpression: '#v = :v', ExpressionAttributeNames: { '#v': 'version' },
+      ExpressionAttributeValues: { ':v': credential.version } } }] : []),
     { Put: { TableName: TABLE, Item: session } },
     { Put: { TableName: TABLE, Item: refresh } },
     ...(consumedPk ? [{ Delete: { TableName: TABLE, Key: { pk: consumedPk },

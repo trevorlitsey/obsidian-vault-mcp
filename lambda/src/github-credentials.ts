@@ -1,3 +1,4 @@
+import { credentialExpiry } from './credential-retention.js';
 import { compareCredential, getItem, randomToken, type Stored } from './storage.js';
 import { refreshGitHubToken, ReconnectRequired, type GitHubTokens } from './github-oauth.js';
 
@@ -9,7 +10,10 @@ interface Credential extends Stored, GitHubTokens {
 
 export async function saveCredential(tokens: GitHubTokens): Promise<string> {
   const id = randomToken();
-  await compareCredential({ pk: `GITHUB#${id}`, version: 0, ...tokens });
+  if (!await compareCredential({ pk: `GITHUB#${id}`, version: 0, ...tokens,
+    expires_at: credentialExpiry(tokens, Math.floor(Date.now() / 1000) + 40 * 60) })) {
+    throw new Error('Unable to save GitHub credential. Please retry.');
+  }
   return id;
 }
 
@@ -23,6 +27,7 @@ export async function githubAccess(binding: { github_token: string; github_crede
     const now = Math.floor(Date.now() / 1000);
     if (!record.access_expires_at || record.access_expires_at > now + 60) return record.access_token;
     if (!record.refresh_token || (record.refresh_expires_at && record.refresh_expires_at <= now)) {
+      if (record.access_expires_at && record.access_expires_at > now) return record.access_token;
       throw new ReconnectRequired();
     }
     // Never take over an abandoned rotation: GitHub may already have consumed its token.
@@ -42,7 +47,7 @@ export async function githubAccess(binding: { github_token: string; github_crede
       throw err;
     }
     // Retry persistence with the same token pair, never rotate again after a successful response.
-    const rotated = { pk, version: locked.version + 1, ...tokens };
+    const rotated = { pk, version: locked.version + 1, ...tokens, expires_at: record.expires_at ?? credentialExpiry(tokens, now + 30 * 86400) };
     for (let write = 0; ; write++) {
       try {
         if (!await compareCredential(rotated, locked.version)) {
